@@ -1,9 +1,13 @@
 import multiprocessing as mp
+import os
+import sys
+import tempfile
 import threading
 
 import pytest
 
 import solcx
+from solcx.utils import lock
 
 
 class ThreadWrap:
@@ -42,3 +46,18 @@ def test_processlock(nosolc):
     for t in threads:
         t.join()
         assert t.exitcode == 0
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="Windows temp dirs are already per user")
+@pytest.mark.skipif(sys.platform != "win32" and os.geteuid() == 0, reason="root can write any file")
+def test_lock_ignores_lock_file_of_other_user(tmp_path, monkeypatch):
+    # Simulate a lock file left behind by another user in a shared temp dir.
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+    monkeypatch.setattr(lock, "_locks", {})
+    other_users_lock = tmp_path / ".solcx-lock-9.9.9"
+    other_users_lock.touch()
+    other_users_lock.chmod(0o444)
+
+    process_lock = lock.get_process_lock("9.9.9")
+    assert process_lock.acquire(False)
+    process_lock.release()
