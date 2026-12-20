@@ -86,7 +86,7 @@ def solc_wrapper(
 
     if (
         success_return_code is None
-        and ("--help" in command or "help" in kwargs)
+        and ("--help" in command or bool(kwargs.get("help")))
         and Version(solc_version.base_version) < Version("0.8.10")
     ):
         success_return_code = 1
@@ -117,7 +117,7 @@ def solc_wrapper(
         else:
             command.extend([key, _to_string(key, value)])
 
-    if "standard_json" not in kwargs and not source_files:
+    if not kwargs.get("standard_json") and not source_files:
         # indicates that solc should read from stdin
         command.append("-")
 
@@ -147,7 +147,7 @@ def solc_wrapper(
             )
         if stderrdata.startswith("Invalid option"):
             # Invalid option to <FLAG>: <OPTION>
-            flag, option = stderrdata.split(": ")
+            flag, option = stderrdata.split(": ", 1)
             flag = flag.split(" ")[-1]
             raise UnknownValue(
                 f"solc {solc_version.base_version} does not accept "
