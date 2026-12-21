@@ -29,6 +29,16 @@ def get_process_lock(lock_id: str) -> Union["UnixLock", "WindowsLock"]:
         return _locks[lock_id]
 
 
+def _lock_file_name(lock_id: str) -> str:
+    if sys.platform == "win32":
+        return f".solcx-lock-{lock_id}"
+
+    # The temp dir is often shared (e.g. /tmp), so include the user id.
+    # Otherwise a lock file left by one user blocks every other user.
+    # Use the effective user id: it owns the files this process creates.
+    return f".solcx-lock-{os.geteuid()}-{lock_id}"
+
+
 class _ProcessLock:
     """
     Ensure an action is both thread-safe and process-safe.
@@ -36,7 +46,7 @@ class _ProcessLock:
 
     def __init__(self, lock_id: str) -> None:
         self._lock = threading.Lock()
-        self._lock_path = Path(tempfile.gettempdir()).joinpath(f".solcx-lock-{lock_id}")
+        self._lock_path = Path(tempfile.gettempdir()).joinpath(_lock_file_name(lock_id))
         self._lock_file = self._lock_path.open("w")
 
 
