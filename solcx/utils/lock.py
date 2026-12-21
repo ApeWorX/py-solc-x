@@ -35,7 +35,8 @@ def _lock_file_name(lock_id: str) -> str:
 
     # The temp dir is often shared (e.g. /tmp), so include the user id.
     # Otherwise a lock file left by one user blocks every other user.
-    return f".solcx-lock-{os.getuid()}-{lock_id}"
+    # Use the effective user id: it owns the files this process creates.
+    return f".solcx-lock-{os.geteuid()}-{lock_id}"
 
 
 class _ProcessLock:
