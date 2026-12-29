@@ -82,26 +82,177 @@ def test_mirror_download_url_uses_tag_folder_and_asset_name():
     )
 
 
-def test_listing_versions_requires_explicit_version_when_mirror_configured(monkeypatch):
-    monkeypatch.delenv("SOLCX_ARTIFACT_BASE_URL", raising=False)
-    with pytest.raises(SolcInstallationError, match="explicit solc version"):
-        solcx.get_installable_solc_versions(artifact_base_url=MIRROR)
+NEXUS_INDEX = """
+<html>
+<head><title>solc-mirror - /</title></head>
+<body>
+<h1>solc-mirror - /</h1>
+<pre>
+<a href="../">../</a>
+<a href="v0.8.27/">v0.8.27/</a>
+<a href="v0.8.28/">v0.8.28/</a>
+<a href="index.html">index.html</a>
+</pre>
+</body>
+</html>
+"""
+
+ARTIFACTORY_INDEX = """
+<!DOCTYPE html>
+<html>
+<head><title>Index of solc-mirror</title></head>
+<body>
+<h1>Index of solc-mirror</h1>
+<pre>
+<a href="../">../</a>
+<a href="https://artifacts.example/solc-mirror/v0.8.26/">v0.8.26/</a>
+<a href="/solc-mirror/v0.8.28">v0.8.28</a>
+<a href="README.txt">README.txt</a>
+</pre>
+</body>
+</html>
+"""
+
+NGINX_AUTOINDEX = """
+<html>
+<head><title>Index of /solc-mirror/</title></head>
+<body>
+<h1>Index of /solc-mirror/</h1><hr><pre><a href="../">../</a>
+<a href="v0.4.10/">v0.4.10/</a>
+<a href="v0.8.27/">v0.8.27/</a>
+<a href="v0.8.28/">v0.8.28/</a>
+<a href="notes.txt">notes.txt</a>
+</pre><hr></body>
+</html>
+"""
+
+APACHE_AUTOINDEX = """
+<!DOCTYPE HTML PUBLIC "-//W3C//DTD HTML 3.2 Final//EN">
+<html>
+ <head><title>Index of /solc-mirror</title></head>
+ <body>
+<h1>Index of /solc-mirror</h1>
+  <table>
+   <tr><td><a href="/">Parent Directory</a></td></tr>
+   <tr><td><a href="v0.8.25/">v0.8.25/</a></td></tr>
+   <tr><td><a href="v0.8.28/">v0.8.28/</a></td></tr>
+   <tr><td><a href="latest.txt">latest.txt</a></td></tr>
+  </table>
+ </body>
+</html>
+"""
+
+
+def _mock_index_response(html, status_code=200):
+    return SimpleNamespace(status_code=status_code, text=html)
+
+
+@pytest.mark.parametrize(
+    "html,expected",
+    [
+        (NEXUS_INDEX, [Version("0.8.28"), Version("0.8.27")]),
+        (ARTIFACTORY_INDEX, [Version("0.8.28"), Version("0.8.26")]),
+        (NGINX_AUTOINDEX, [Version("0.8.28"), Version("0.8.27")]),
+        (APACHE_AUTOINDEX, [Version("0.8.28"), Version("0.8.25")]),
+    ],
+)
+def test_mirror_version_listing_parses_html_indexes(monkeypatch, html, expected):
+    requested = []
+
+    def fake_get(url, *args, **kwargs):
+        requested.append(url)
+        return _mock_index_response(html)
+
+    monkeypatch.setattr("solcx.install.requests.get", fake_get)
+
+    assert solcx.get_installable_solc_versions(artifact_base_url=f"{MIRROR}/") == expected
+    assert requested == [f"{MIRROR}/"]
 
 
 @pytest.mark.skipif("sys.platform == 'win32'")
-def test_listing_compilable_versions_requires_explicit_version_when_mirror_configured():
-    with pytest.raises(SolcInstallationError, match="explicit solc version"):
-        solcx.get_compilable_solc_versions(artifact_base_url=MIRROR)
+def test_mirror_compilable_versions_use_html_index(monkeypatch):
+    monkeypatch.setattr(
+        "solcx.install.requests.get",
+        lambda *args, **kwargs: _mock_index_response(NEXUS_INDEX),
+    )
+    assert solcx.get_compilable_solc_versions(artifact_base_url=MIRROR) == [
+        Version("0.8.28"),
+        Version("0.8.27"),
+    ]
 
 
-def test_install_solc_pragma_requires_default_sources_when_mirror_configured():
-    with pytest.raises(SolcInstallationError, match="explicit solc version"):
-        solcx.install_solc_pragma("pragma solidity ^0.8.0;", artifact_base_url=MIRROR)
+def test_mirror_listing_fails_when_index_request_fails(monkeypatch):
+    monkeypatch.setattr(
+        "solcx.install.requests.get",
+        lambda *args, **kwargs: _mock_index_response("not found", status_code=404),
+    )
+    with pytest.raises(SolcInstallationError, match="browsable HTML directory index"):
+        solcx.get_installable_solc_versions(artifact_base_url=MIRROR)
 
 
-def test_install_latest_requires_explicit_version_when_mirror_configured(nosolc):
-    with pytest.raises(SolcInstallationError, match="explicit solc version"):
-        solcx.install_solc("latest", artifact_base_url=MIRROR)
+def test_mirror_listing_fails_when_index_has_no_versions(monkeypatch):
+    monkeypatch.setattr(
+        "solcx.install.requests.get",
+        lambda *args, **kwargs: _mock_index_response("<html><a href='../'>../</a></html>"),
+    )
+    with pytest.raises(SolcInstallationError, match="Pass an explicit solc version"):
+        solcx.get_installable_solc_versions(artifact_base_url=MIRROR)
+
+
+def test_mirror_listing_fails_when_request_raises(monkeypatch):
+    def fail_get(*args, **kwargs):
+        raise solcx.install.requests.RequestException("connection refused")
+
+    monkeypatch.setattr("solcx.install.requests.get", fail_get)
+    with pytest.raises(SolcInstallationError, match="browsable HTML directory index"):
+        solcx.get_installable_solc_versions(artifact_base_url=MIRROR)
+
+
+def test_install_latest_from_mirror_uses_html_index(monkeypatch, nosolc):
+    downloaded = {}
+
+    def fake_get(url, *args, **kwargs):
+        assert url == f"{MIRROR}/"
+        return _mock_index_response(NEXUS_INDEX)
+
+    def fake_download(url, show_progress):
+        downloaded["url"] = url
+        return b"fake-solc-binary"
+
+    monkeypatch.setattr("solcx.install.requests.get", fake_get)
+    monkeypatch.setattr("solcx.install._get_os_name", lambda: "linux")
+    monkeypatch.setattr("solcx.install._download_solc", fake_download)
+    monkeypatch.setattr("solcx.install._validate_installation", lambda *args, **kwargs: None)
+
+    installed = solcx.install_solc("latest", artifact_base_url=MIRROR, solcx_binary_path=nosolc)
+
+    assert installed == VERSION
+    assert downloaded["url"] == f"{MIRROR}/v0.8.28/solc-static-linux"
+
+
+def test_install_solc_pragma_from_mirror_uses_html_index(monkeypatch, nosolc):
+    downloaded = {}
+
+    def fake_download(url, show_progress):
+        downloaded["url"] = url
+        return b"fake-solc-binary"
+
+    monkeypatch.setattr(
+        "solcx.install.requests.get",
+        lambda *args, **kwargs: _mock_index_response(NEXUS_INDEX),
+    )
+    monkeypatch.setattr("solcx.install._get_os_name", lambda: "linux")
+    monkeypatch.setattr("solcx.install._download_solc", fake_download)
+    monkeypatch.setattr("solcx.install._validate_installation", lambda *args, **kwargs: None)
+
+    installed = solcx.install_solc_pragma(
+        "pragma solidity ^0.8.0;",
+        artifact_base_url=MIRROR,
+        solcx_binary_path=nosolc,
+    )
+
+    assert installed == VERSION
+    assert downloaded["url"] == f"{MIRROR}/v0.8.28/solc-static-linux"
 
 
 def test_install_solc_downloads_from_mirror(monkeypatch, nosolc):
@@ -111,7 +262,11 @@ def test_install_solc_downloads_from_mirror(monkeypatch, nosolc):
         downloaded["url"] = url
         return b"fake-solc-binary"
 
+    def fail_listing(*args, **kwargs):
+        raise AssertionError("Installing an exact version must not list mirror versions")
+
     monkeypatch.setattr("solcx.install._get_os_name", lambda: "linux")
+    monkeypatch.setattr("solcx.install.requests.get", fail_listing)
     monkeypatch.setattr("solcx.install._download_solc", fake_download)
     monkeypatch.setattr("solcx.install._validate_installation", lambda *args, **kwargs: None)
 
@@ -213,6 +368,10 @@ def test_compile_solc_downloads_source_from_mirror(monkeypatch, nosolc, cwd):
             install_folder.mkdir()
             install_folder.joinpath("solc").write_bytes(b"compiled-solc")
 
+    def fail_listing(*args, **kwargs):
+        raise AssertionError("Compiling an exact version must not list mirror versions")
+
+    monkeypatch.setattr("solcx.install.requests.get", fail_listing)
     monkeypatch.setattr("solcx.install._download_solc", fake_download)
     monkeypatch.setattr("solcx.install.subprocess.check_call", fake_check_call)
     monkeypatch.setattr("solcx.install._validate_installation", lambda *args, **kwargs: None)
@@ -221,6 +380,40 @@ def test_compile_solc_downloads_source_from_mirror(monkeypatch, nosolc, cwd):
 
     assert downloaded["url"] == f"{MIRROR}/v0.8.28/solidity_0.8.28.tar.gz"
     assert nosolc.joinpath("solc-v0.8.28").read_bytes() == b"compiled-solc"
+
+
+@pytest.mark.skipif("sys.platform == 'win32'")
+def test_compile_solc_latest_from_mirror_uses_html_index(monkeypatch, nosolc, cwd):
+    downloaded = {}
+
+    def fake_download(url, show_progress):
+        downloaded["url"] = url
+        buffer = io.BytesIO()
+        with tarfile.open(fileobj=buffer, mode="w:gz") as archive:
+            info = tarfile.TarInfo(name="solidity_0.8.28/README")
+            payload = b"source"
+            info.size = len(payload)
+            archive.addfile(info, io.BytesIO(payload))
+        return buffer.getvalue()
+
+    def fake_check_call(cmd, **kwargs):
+        if cmd == ["make"]:
+            install_folder = Path.cwd().joinpath("solc")
+            install_folder.mkdir()
+            install_folder.joinpath("solc").write_bytes(b"compiled-solc")
+
+    monkeypatch.setattr(
+        "solcx.install.requests.get",
+        lambda *args, **kwargs: _mock_index_response(NEXUS_INDEX),
+    )
+    monkeypatch.setattr("solcx.install._download_solc", fake_download)
+    monkeypatch.setattr("solcx.install.subprocess.check_call", fake_check_call)
+    monkeypatch.setattr("solcx.install._validate_installation", lambda *args, **kwargs: None)
+
+    compiled = solcx.compile_solc(artifact_base_url=MIRROR, solcx_binary_path=nosolc)
+
+    assert compiled == VERSION
+    assert downloaded["url"] == f"{MIRROR}/v0.8.28/solidity_0.8.28.tar.gz"
 
 
 @pytest.mark.skipif("sys.platform == 'win32'")

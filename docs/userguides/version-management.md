@@ -109,9 +109,12 @@ export SOLCX_ARTIFACT_BASE_URL="https://artifacts.example/solc-mirror"
 python -c "import solcx; solcx.install_solc('0.8.28')"
 ```
 
-A corporate mirror is not assumed to provide `list.json` or the GitHub releases API.
-When a base URL is configured, pass an explicit compiler version.
-`get_installable_solc_versions()`, `get_compilable_solc_versions()`, `install_solc("latest")`, and `install_solc_pragma()` require the default download sources.
+When a base URL is configured, py-solc-x discovers versions by requesting `<base_url>/` and parsing the HTML directory index for version-tag folders such as `v0.8.28/`.
+This works with common artifact stores that expose a browsable index, including Nexus raw repositories, Artifactory generic repositories, and nginx or Apache autoindex pages.
+Relative and absolute links are accepted, and parent-directory or non-version entries are ignored.
+
+If the listing request fails or the index contains no version folders, py-solc-x raises `SolcInstallationError` and asks for an exact version.
+Installing or compiling an exact version never depends on listing.
 
 When no base URL is configured, py-solc-x uses the default download sources and version listing.
 
@@ -121,6 +124,7 @@ When no base URL is configured, py-solc-x uses the default download sources and 
 import solcx
 
 solcx.get_installable_solc_versions()
+solcx.get_installable_solc_versions(artifact_base_url="https://artifacts.example/solc-mirror")
 ```
 
 ## Installing Precompiled Binaries
