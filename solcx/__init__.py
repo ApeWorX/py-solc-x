@@ -1,6 +1,7 @@
 from solcx import wrapper
 from solcx.install import (
     compile_solc,
+    get_artifact_base_url,
     get_compilable_solc_versions,
     get_installable_solc_versions,
     get_installed_solc_versions,
@@ -18,6 +19,7 @@ __all__ = [
     "compile_solc",
     "compile_source",
     "compile_standard",
+    "get_artifact_base_url",
     "get_compilable_solc_versions",
     "get_installable_solc_versions",
     "get_installed_solc_versions",

@@ -32,6 +32,20 @@ cd py-solc-x
 uv sync
 ```
 
+## Alternative Artifact Registry
+
+To install compiler binaries from a corporate mirror instead of the default download sources, set a base URL.
+The mirror must store official GitHub release assets under `<base_url>/<version tag>/<asset file name>`, for example `https://artifacts.example/solc-mirror/v0.8.28/solc-static-linux`.
+
+```python
+import solcx
+
+solcx.install_solc("0.8.28", artifact_base_url="https://artifacts.example/solc-mirror")
+```
+
+You can also set the `SOLCX_ARTIFACT_BASE_URL` environment variable.
+When a mirror is configured, pass an explicit compiler version because version listing is unavailable.
+
 ## Documentation
 
 Documentation is hosted at [Read the Docs](https://solcx.readthedocs.io/en/latest/).
