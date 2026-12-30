@@ -137,7 +137,7 @@ def pragmapatch(monkeypatch):
     )
     monkeypatch.setattr(
         "solcx.install.get_installable_solc_versions",
-        lambda: [
+        lambda *args, **kwargs: [
             Version("0.4.11"),
             Version("0.4.24"),
             Version("0.4.26"),

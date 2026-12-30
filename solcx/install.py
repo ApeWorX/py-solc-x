@@ -16,8 +16,10 @@ import time
 import warnings
 import zipfile
 from base64 import b64encode
+from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
+from urllib.parse import unquote, urlparse, urlunparse
 
 import requests
 from packaging.specifiers import SpecifierSet
@@ -46,9 +48,14 @@ GITHUB_RELEASES = "https://api.github.com/repos/argotorg/solidity/releases?per_p
 DOWNLOAD_CHUNK_SIZE = 1024 * 1024
 
 MINIMAL_SOLC_VERSION = Version("0.4.11")
+# GitHub release assets switched Windows builds from a zip to a standalone exe.
+WINDOWS_GITHUB_EXE_MIN_VERSION = Version("0.7.2")
+# Official GitHub releases started publishing a macOS binary at this version.
+MACOS_GITHUB_BINARY_MIN_VERSION = Version("0.6.9")
 LOGGER = logging.getLogger("solcx")
 
 SOLCX_BINARY_PATH_VARIABLE = "SOLCX_BINARY_PATH"
+SOLCX_ARTIFACT_BASE_URL_VARIABLE = "SOLCX_ARTIFACT_BASE_URL"
 
 _default_solc_binary = None
 
@@ -71,6 +78,161 @@ def _convert_and_validate_version(version: str | Version) -> Version:
     if version not in SpecifierSet(">=0.4.11"):
         raise UnsupportedVersionError("py-solc-x does not support solc versions <0.4.11")
     return version
+
+
+def get_artifact_base_url(artifact_base_url: str | None = None) -> str | None:
+    """
+    Return the configured artifact registry base URL, if any.
+
+    A keyword argument takes precedence over the ``SOLCX_ARTIFACT_BASE_URL``
+    environment variable. Trailing slashes are stripped. An empty value is
+    treated as unset.
+
+    Args:
+      artifact_base_url (Optional[str]): User-defined registry base URL.
+
+    Returns:
+      Optional[str]: Normalized base URL, or ``None`` when using the default
+        download sources.
+    """
+    value = (
+        artifact_base_url
+        if artifact_base_url is not None
+        else os.getenv(SOLCX_ARTIFACT_BASE_URL_VARIABLE)
+    )
+    if not value:
+        return None
+    return value.rstrip("/")
+
+
+def _github_release_tag(version: Version) -> str:
+    # Official Solidity GitHub releases use tags of the form vX.Y.Z.
+    return f"v{version.base_version}"
+
+
+def _github_binary_filename(version: Version, os_name: str | None = None) -> str:
+    # File names match the official GitHub release assets for this OS and version.
+    os_name = os_name or _get_os_name()
+    if os_name == "linux":
+        return "solc-static-linux"
+    if os_name == "macosx":
+        if version < MACOS_GITHUB_BINARY_MIN_VERSION:
+            raise SolcInstallationError(
+                f"Solc {version.base_version} has no macOS binary on the official GitHub "
+                f"release. GitHub published macOS assets starting with "
+                f"v{MACOS_GITHUB_BINARY_MIN_VERSION}."
+            )
+        return "solc-macos"
+    if os_name == "windows":
+        if version < WINDOWS_GITHUB_EXE_MIN_VERSION:
+            return "solidity-windows.zip"
+        return "solc-windows.exe"
+    raise OSError(f"Unsupported OS: '{os_name}' - py-solc-x supports Linux, OSX and Windows")
+
+
+def _github_source_filename(version: Version) -> str:
+    return f"solidity_{version.base_version}.tar.gz"
+
+
+def _mirror_download_url(artifact_base_url: str, version: Version, filename: str) -> str:
+    return f"{artifact_base_url.rstrip('/')}/{_github_release_tag(version)}/{filename}"
+
+
+class _HrefParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hrefs: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        if tag.lower() != "a":
+            return
+        for name, value in attrs:
+            if name.lower() == "href" and value:
+                self.hrefs.append(value)
+
+
+def _version_from_index_href(href: str) -> Version | None:
+    # Directory indexes may use relative or absolute links, with or without a trailing slash.
+    parsed = urlparse(href.strip())
+    path = unquote(parsed.path).rstrip("/")
+    name = path.rsplit("/", 1)[-1]
+    if not name or name in {".", ".."} or not name.startswith("v"):
+        return None
+    try:
+        version = Version(name[1:])
+    except InvalidVersion:
+        return None
+    if version < MINIMAL_SOLC_VERSION:
+        return None
+    return version
+
+
+def _parse_mirror_index_versions(html: str) -> list[Version]:
+    parser = _HrefParser()
+    parser.feed(html)
+    versions = {
+        version for href in parser.hrefs if (version := _version_from_index_href(href)) is not None
+    }
+    return sorted(versions, reverse=True)
+
+
+def _mirror_listing_error(artifact_base_url: str, detail: str) -> SolcInstallationError:
+    return SolcInstallationError(
+        f"Unable to list solc versions from artifact registry '{artifact_base_url}': {detail}. "
+        "The mirror does not expose a browsable HTML directory index. "
+        "Pass an explicit solc version instead."
+    )
+
+
+_NEXUS3_REPOSITORY_PATH = re.compile(r"^(?P<prefix>.*?)/repository/(?P<repo>[^/]+)(?P<rest>/.*)?$")
+
+
+def _nexus3_browse_url(artifact_base_url: str) -> str | None:
+    # Nexus 3 serves downloads from /repository/<repo>/..., but HTML listings live at
+    # /service/rest/repository/browse/<repo>/.... A context path may precede /repository/.
+    parsed = urlparse(artifact_base_url)
+    match = _NEXUS3_REPOSITORY_PATH.match(parsed.path.rstrip("/"))
+    if not match:
+        return None
+    prefix = match.group("prefix") or ""
+    repo = match.group("repo")
+    rest = match.group("rest") or ""
+    browse_path = f"{prefix}/service/rest/repository/browse/{repo}{rest}/"
+    return urlunparse((parsed.scheme, parsed.netloc, browse_path, "", "", ""))
+
+
+def _fetch_mirror_index(url: str) -> tuple[str | None, str]:
+    try:
+        response = requests.get(url)
+    except requests.RequestException as exc:
+        return None, str(exc)
+    if response.status_code != 200:
+        return None, f"received status code {response.status_code} from {url}"
+    return response.text, ""
+
+
+def _list_mirror_solc_versions(artifact_base_url: str) -> list[Version]:
+    index_url = f"{artifact_base_url.rstrip('/')}/"
+    html, detail = _fetch_mirror_index(index_url)
+
+    if html is None:
+        browse_url = _nexus3_browse_url(artifact_base_url)
+        if browse_url:
+            html, browse_detail = _fetch_mirror_index(browse_url)
+            if html is None:
+                detail = f"{detail}; Nexus 3 browse listing failed: {browse_detail}"
+            else:
+                index_url = browse_url
+
+    if html is None:
+        raise _mirror_listing_error(artifact_base_url, detail)
+
+    versions = _parse_mirror_index_versions(html)
+    if not versions:
+        raise _mirror_listing_error(
+            artifact_base_url, f"no version tag folders were found at {index_url}"
+        )
+    return versions
 
 
 def _unlink_solc(solc_path: Path) -> None:
@@ -307,6 +469,7 @@ def install_solc_pragma(
     install: bool = True,
     show_progress: bool = False,
     solcx_binary_path: Path | str | None = None,
+    artifact_base_url: str | None = None,
 ) -> Version:
     """
     Find, and optionally install, the latest compatible ``solc`` version
@@ -322,14 +485,25 @@ def install_solc_pragma(
         ``False``.
       solcx_binary_path (Optional[Union[Path, str]]): User-defined path,
         used to override the default installation directory.
+      artifact_base_url (Optional[str]): Base URL of an alternative artifact
+        registry that mirrors official GitHub release assets. Falls back to
+        the ``SOLCX_ARTIFACT_BASE_URL`` environment variable. When a mirror is
+        configured, versions are discovered from the registry HTML directory
+        index.
 
     Returns:
       Version: Installed ``solc`` version.
     """
 
-    installed_versions = get_installable_solc_versions()
+    artifact_base_url = get_artifact_base_url(artifact_base_url)
+    installed_versions = get_installable_solc_versions(artifact_base_url=artifact_base_url)
     if version := select_pragma_version(pragma_string, installed_versions):
-        install_solc(version, show_progress=show_progress, solcx_binary_path=solcx_binary_path)
+        install_solc(
+            version,
+            show_progress=show_progress,
+            solcx_binary_path=solcx_binary_path,
+            artifact_base_url=artifact_base_url,
+        )
     else:
         raise UnsupportedVersionError(
             f"Compatible solc version does not exist matching '{pragma_string}'."
@@ -338,13 +512,23 @@ def install_solc_pragma(
     return version
 
 
-def get_installable_solc_versions() -> list[Version]:
+def get_installable_solc_versions(artifact_base_url: str | None = None) -> list[Version]:
     """
     Return a list of all ``solc`` versions that can be installed by py-solc-x.
+
+    Args:
+      artifact_base_url (Optional[str]): Base URL of an alternative artifact
+        registry. Falls back to the ``SOLCX_ARTIFACT_BASE_URL`` environment
+        variable. When a mirror is configured, versions are discovered by
+        parsing the HTML directory index at ``<base_url>/``.
 
     Returns:
       List: List of Versions objects of installable ``solc`` versions.
     """
+    artifact_base_url = get_artifact_base_url(artifact_base_url)
+    if artifact_base_url:
+        return _list_mirror_solc_versions(artifact_base_url)
+
     data = requests.get(BINARY_DOWNLOAD_BASE.format(_get_os_name(), "list.json"))
     if data.status_code != 200:
         raise ConnectionError(
@@ -356,7 +540,9 @@ def get_installable_solc_versions() -> list[Version]:
 
 
 def get_compilable_solc_versions(
-    headers: dict | None = None, rate_limit_wait_time: float = 3.0
+    headers: dict | None = None,
+    rate_limit_wait_time: float = 3.0,
+    artifact_base_url: str | None = None,
 ) -> list[Version]:
     """
     Return a list of all ``solc`` versions that can be compiled from source by py-solc-x.
@@ -366,12 +552,20 @@ def get_compilable_solc_versions(
       rate_limit_wait_time (float): A value to use when waiting for rate-limiting.
         Defaults to 3.0 but will increment to the value plus it's half for the
         subsequent call.
+      artifact_base_url (Optional[str]): Base URL of an alternative artifact
+        registry. Falls back to the ``SOLCX_ARTIFACT_BASE_URL`` environment
+        variable. When a mirror is configured, versions are discovered by
+        parsing the HTML directory index at ``<base_url>/``.
 
     Returns:
       List: List of Versions objects of installable `solc` versions.
     """
     if _get_os_name() == "windows":
         raise OSError("Compiling from source is not supported on Windows systems")
+
+    artifact_base_url = get_artifact_base_url(artifact_base_url)
+    if artifact_base_url:
+        return _list_mirror_solc_versions(artifact_base_url)
 
     version_list = []
     pattern = "solidity_[0-9].[0-9].[0-9]{1,}.tar.gz"
@@ -397,7 +591,9 @@ def get_compilable_solc_versions(
             # Wait and retry
             time.sleep(rate_limit_wait_time)
             return get_compilable_solc_versions(
-                headers, rate_limit_wait_time=rate_limit_wait_time + (rate_limit_wait_time / 2)
+                headers,
+                rate_limit_wait_time=rate_limit_wait_time + (rate_limit_wait_time / 2),
+                artifact_base_url=artifact_base_url,
             )
 
         raise ConnectionError(msg)
@@ -438,27 +634,35 @@ def install_solc(
     version: str | Version = "latest",
     show_progress: bool = False,
     solcx_binary_path: Path | str | None = None,
+    artifact_base_url: str | None = None,
 ) -> Version:
     """
     Download and install a precompiled version of ``solc``.
 
     Args:
       version (Union[str, Version]): Version of ``solc`` to install.
-        Default is the newest available version.
+        Default is the newest available version. When an artifact registry
+        base URL is configured, ``latest`` is resolved from the registry HTML
+        directory index. Installing an explicit version does not require listing.
       show_progress (bool): If ``True``, display a progress bar while
         downloading. Requires installing the ``tqdm`` package.
       solcx_binary_path (Optional[Union[Path, str]]): User-defined path,
         used to override the default installation directory.
+      artifact_base_url (Optional[str]): Base URL of an alternative artifact
+        registry that mirrors official GitHub release assets under
+        ``<base_url>/<version tag>/<asset file name>``. Falls back to the
+        ``SOLCX_ARTIFACT_BASE_URL`` environment variable. When unset, binaries
+        are downloaded from the default sources.
 
     Returns:
       Version: installed solc version
     """
 
-    version = (
-        get_installable_solc_versions()[0]
-        if version == "latest"
-        else _convert_and_validate_version(version)
-    )
+    artifact_base_url = get_artifact_base_url(artifact_base_url)
+    if version == "latest":
+        version = get_installable_solc_versions(artifact_base_url=artifact_base_url)[0]
+    else:
+        version = _convert_and_validate_version(version)
 
     os_name = _get_os_name()
     process_lock = get_process_lock(str(version))
@@ -471,23 +675,30 @@ def install_solc(
             LOGGER.info(f"solc {version} already installed at: {path}")
             return version
 
-        data = requests.get(BINARY_DOWNLOAD_BASE.format(_get_os_name(), "list.json"))
-        if data.status_code != 200:
-            raise ConnectionError(
-                f"Status {data.status_code} when getting versions from binaries.soliditylang.org"
-            )
-        try:
-            filename = data.json()["releases"][str(version)]
-        except KeyError:
-            raise SolcInstallationError(f"Solc binary for v{version} is not available for this OS")
+        if artifact_base_url:
+            filename = _github_binary_filename(version, os_name)
+            download = _mirror_download_url(artifact_base_url, version, filename)
+        else:
+            data = requests.get(BINARY_DOWNLOAD_BASE.format(_get_os_name(), "list.json"))
+            if data.status_code != 200:
+                raise ConnectionError(
+                    f"Status {data.status_code} when getting versions from binaries.soliditylang.org"
+                )
+            try:
+                filename = data.json()["releases"][str(version)]
+            except KeyError:
+                raise SolcInstallationError(
+                    f"Solc binary for v{version} is not available for this OS"
+                )
+            download = BINARY_DOWNLOAD_BASE.format(_get_os_name(), filename)
 
         if os_name in ("linux", "macosx"):
             _install_solc_unix(
-                version, filename, show_progress, solcx_binary_path=solcx_binary_path
+                version, download, show_progress, solcx_binary_path=solcx_binary_path
             )
         elif os_name == "windows":
             _install_solc_windows(
-                version, filename, show_progress, solcx_binary_path=solcx_binary_path
+                version, filename, download, show_progress, solcx_binary_path=solcx_binary_path
             )
 
         base_version = version if isinstance(version, str) else version.base_version
@@ -508,6 +719,7 @@ def compile_solc(
     version: str | Version | None = None,
     show_progress: bool = False,
     solcx_binary_path: Path | str | None = None,
+    artifact_base_url: str | None = None,
 ) -> Version:
     """
     Install a version of `solc` by downloading and compiling source code.
@@ -515,11 +727,18 @@ def compile_solc(
     Args:
         version (Union[str, Version]): Version of `solc` to install.
           Use literal ``"latest"`` or ``None`` to install the latest version.
-          Default is the latest.
+          Default is the latest. When an artifact registry base URL is
+          configured, ``latest`` is resolved from the registry HTML directory
+          index. Compiling an explicit version does not require listing.
         show_progress (bool): If ``True``, display a progress bar while downloading.
           Requires installing the `tqdm` package.
         solcx_binary_path (Optional[Union[Path, str]]): User-defined path, used to
           override the default installation directory.
+        artifact_base_url (Optional[str]): Base URL of an alternative artifact
+          registry that mirrors official GitHub release assets under
+          ``<base_url>/<version tag>/<asset file name>``. Falls back to the
+          ``SOLCX_ARTIFACT_BASE_URL`` environment variable. When unset, source
+          archives are downloaded from the default GitHub releases.
 
     Returns:
         Version: The version of the compiler installed.
@@ -527,8 +746,9 @@ def compile_solc(
     if _get_os_name() == "windows":
         raise OSError("Compiling from source is not supported on Windows systems")
 
+    artifact_base_url = get_artifact_base_url(artifact_base_url)
     if version in (None, "latest"):
-        solc_version = get_compilable_solc_versions()[0]
+        solc_version = get_compilable_solc_versions(artifact_base_url=artifact_base_url)[0]
 
     elif version is not None:
         solc_version = _convert_and_validate_version(version)
@@ -548,9 +768,11 @@ def compile_solc(
             return solc_version
 
         temp_path = _get_temp_folder()
-        download = SOURCE_DOWNLOAD_BASE.format(
-            solc_version.base_version, f"solidity_{solc_version.base_version}.tar.gz"
-        )
+        source_filename = _github_source_filename(solc_version)
+        if artifact_base_url:
+            download = _mirror_download_url(artifact_base_url, solc_version, source_filename)
+        else:
+            download = SOURCE_DOWNLOAD_BASE.format(solc_version.base_version, source_filename)
         install_path = get_solcx_install_folder(solcx_binary_path).joinpath(
             f"solc-v{solc_version.base_version}"
         )
@@ -658,9 +880,8 @@ def _download_solc(url: str, show_progress: bool, rate_limit_wait_time: float = 
 
 
 def _install_solc_unix(
-    version: Version, filename: str, show_progress: bool, solcx_binary_path: Path | str | None
+    version: Version, download: str, show_progress: bool, solcx_binary_path: Path | str | None
 ) -> None:
-    download = BINARY_DOWNLOAD_BASE.format(_get_os_name(), filename)
     install_path = get_solcx_install_folder(solcx_binary_path=solcx_binary_path).joinpath(
         f"solc-v{version}"
     )
@@ -673,9 +894,12 @@ def _install_solc_unix(
 
 
 def _install_solc_windows(
-    version: Version, filename: str, show_progress: bool, solcx_binary_path: Path | str | None
+    version: Version,
+    filename: str,
+    download: str,
+    show_progress: bool,
+    solcx_binary_path: Path | str | None,
 ) -> None:
-    download = BINARY_DOWNLOAD_BASE.format(_get_os_name(), filename)
     install_path = get_solcx_install_folder(solcx_binary_path).joinpath(f"solc-v{version}")
 
     temp_path = _get_temp_folder()
@@ -742,5 +966,10 @@ if __name__ == "__main__":
     argument_parser = argparse.ArgumentParser()
     argument_parser.add_argument("version")
     argument_parser.add_argument("--solcx-binary-path", default=None)
+    argument_parser.add_argument("--artifact-base-url", default=None)
     args = argument_parser.parse_args()
-    install_solc(args.version, solcx_binary_path=args.solcx_binary_path)
+    install_solc(
+        args.version,
+        solcx_binary_path=args.solcx_binary_path,
+        artifact_base_url=args.artifact_base_url,
+    )
