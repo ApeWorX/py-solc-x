@@ -25,7 +25,6 @@ def pytest_addoption(parser):
 
 def pytest_configure(config):
     config.addinivalue_line("markers", "min_solc: minimum version of solc to run test against")
-    config.addinivalue_line("markers", "nexus3: Integration tests against a live Nexus 3 instance")
 
 
 def pytest_collection(session):

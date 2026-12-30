@@ -134,10 +134,7 @@ addopts = """
 """
 python_files = "test_*.py"
 testpaths = "tests"
-markers = [
-    "fuzzing: Run Hypothesis fuzz test suite",
-    "nexus3: Integration tests against a live Nexus 3 instance",
-]
+markers = "fuzzing: Run Hypothesis fuzz test suite"
 
 [tool.mdformat]
 number = true
