@@ -16,8 +16,11 @@ from solcx.install import (
     _github_release_tag,
     _github_source_filename,
     _mirror_download_url,
+    _nexus3_browse_url,
+    _parse_mirror_index_versions,
 )
 
+FIXTURES = Path(__file__).parent.joinpath("fixtures")
 MIRROR = "https://artifacts.example/solc-mirror"
 VERSION = Version("0.8.28")
 
@@ -167,6 +170,85 @@ def test_mirror_version_listing_parses_html_indexes(monkeypatch, html, expected)
 
     assert solcx.get_installable_solc_versions(artifact_base_url=f"{MIRROR}/") == expected
     assert requested == [f"{MIRROR}/"]
+
+
+@pytest.mark.parametrize(
+    "fixture_name,expected",
+    [
+        (
+            "artifactory-index.html",
+            [Version("0.8.28"), Version("0.8.27"), Version("0.8.26")],
+        ),
+        (
+            "nexus2-index.html",
+            [Version("0.8.28"), Version("0.8.27"), Version("0.8.26")],
+        ),
+        (
+            "nexus3-browse-root.html",
+            [Version("0.8.28"), Version("0.8.27")],
+        ),
+        ("nexus3-browse-version.html", []),
+    ],
+)
+def test_mirror_version_listing_parses_real_html_snapshots(fixture_name, expected):
+    html = FIXTURES.joinpath(fixture_name).read_text()
+    assert _parse_mirror_index_versions(html) == expected
+
+
+@pytest.mark.parametrize(
+    "base_url,expected",
+    [
+        (
+            "https://nexus.example/repository/solc-mirror",
+            "https://nexus.example/service/rest/repository/browse/solc-mirror/",
+        ),
+        (
+            "https://nexus.example/repository/solc-mirror/",
+            "https://nexus.example/service/rest/repository/browse/solc-mirror/",
+        ),
+        (
+            "https://nexus.example/nexus/repository/solc-mirror/compilers",
+            "https://nexus.example/nexus/service/rest/repository/browse/solc-mirror/compilers/",
+        ),
+        ("https://artifacts.example/solc-mirror", None),
+    ],
+)
+def test_nexus3_browse_url(base_url, expected):
+    assert _nexus3_browse_url(base_url) == expected
+
+
+def test_nexus3_listing_retries_browse_endpoint(monkeypatch):
+    requested = []
+    base_url = "https://nexus.example/repository/solc-mirror"
+
+    def fake_get(url, *args, **kwargs):
+        requested.append(url)
+        if url == f"{base_url}/":
+            return _mock_index_response("not found", status_code=404)
+        if url == "https://nexus.example/service/rest/repository/browse/solc-mirror/":
+            return _mock_index_response(NEXUS_INDEX)
+        raise AssertionError(f"Unexpected URL: {url}")
+
+    monkeypatch.setattr("solcx.install.requests.get", fake_get)
+
+    assert solcx.get_installable_solc_versions(artifact_base_url=base_url) == [
+        Version("0.8.28"),
+        Version("0.8.27"),
+    ]
+    assert requested == [
+        f"{base_url}/",
+        "https://nexus.example/service/rest/repository/browse/solc-mirror/",
+    ]
+
+
+def test_nexus3_listing_fails_when_browse_endpoint_also_fails(monkeypatch):
+    base_url = "https://nexus.example/repository/solc-mirror"
+    monkeypatch.setattr(
+        "solcx.install.requests.get",
+        lambda *args, **kwargs: _mock_index_response("not found", status_code=404),
+    )
+    with pytest.raises(SolcInstallationError, match="browsable HTML directory index"):
+        solcx.get_installable_solc_versions(artifact_base_url=base_url)
 
 
 @pytest.mark.skipif("sys.platform == 'win32'")

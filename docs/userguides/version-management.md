@@ -113,6 +113,10 @@ When a base URL is configured, py-solc-x discovers versions by requesting `<base
 This works with common artifact stores that expose a browsable index, including Nexus raw repositories, Artifactory generic repositories, and nginx or Apache autoindex pages.
 Relative and absolute links are accepted, and parent-directory or non-version entries are ignored.
 
+Nexus 3 serves downloads from `<host>/repository/<repo>/...`, but that path usually does not return a directory listing.
+If the first listing request fails and the base URL matches `/repository/<repo>/...`, py-solc-x retries listing at the corresponding `<host>/service/rest/repository/browse/<repo>/...` URL.
+A context path before `/repository/` is preserved. Downloads still use the configured base URL.
+
 If the listing request fails or the index contains no version folders, py-solc-x raises `SolcInstallationError` and asks for an exact version.
 Installing or compiling an exact version never depends on listing.
 

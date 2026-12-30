@@ -19,7 +19,7 @@ from base64 import b64encode
 from html.parser import HTMLParser
 from io import BytesIO
 from pathlib import Path
-from urllib.parse import unquote, urlparse
+from urllib.parse import unquote, urlparse, urlunparse
 
 import requests
 from packaging.specifiers import SpecifierSet
@@ -184,19 +184,50 @@ def _mirror_listing_error(artifact_base_url: str, detail: str) -> SolcInstallati
     )
 
 
+_NEXUS3_REPOSITORY_PATH = re.compile(r"^(?P<prefix>.*?)/repository/(?P<repo>[^/]+)(?P<rest>/.*)?$")
+
+
+def _nexus3_browse_url(artifact_base_url: str) -> str | None:
+    # Nexus 3 serves downloads from /repository/<repo>/..., but HTML listings live at
+    # /service/rest/repository/browse/<repo>/.... A context path may precede /repository/.
+    parsed = urlparse(artifact_base_url)
+    match = _NEXUS3_REPOSITORY_PATH.match(parsed.path.rstrip("/"))
+    if not match:
+        return None
+    prefix = match.group("prefix") or ""
+    repo = match.group("repo")
+    rest = match.group("rest") or ""
+    browse_path = f"{prefix}/service/rest/repository/browse/{repo}{rest}/"
+    return urlunparse((parsed.scheme, parsed.netloc, browse_path, "", "", ""))
+
+
+def _fetch_mirror_index(url: str) -> tuple[str | None, str]:
+    try:
+        response = requests.get(url)
+    except requests.RequestException as exc:
+        return None, str(exc)
+    if response.status_code != 200:
+        return None, f"received status code {response.status_code} from {url}"
+    return response.text, ""
+
+
 def _list_mirror_solc_versions(artifact_base_url: str) -> list[Version]:
     index_url = f"{artifact_base_url.rstrip('/')}/"
-    try:
-        response = requests.get(index_url)
-    except requests.RequestException as exc:
-        raise _mirror_listing_error(artifact_base_url, str(exc)) from exc
+    html, detail = _fetch_mirror_index(index_url)
 
-    if response.status_code != 200:
-        raise _mirror_listing_error(
-            artifact_base_url, f"received status code {response.status_code} from {index_url}"
-        )
+    if html is None:
+        browse_url = _nexus3_browse_url(artifact_base_url)
+        if browse_url:
+            html, browse_detail = _fetch_mirror_index(browse_url)
+            if html is None:
+                detail = f"{detail}; Nexus 3 browse listing failed: {browse_detail}"
+            else:
+                index_url = browse_url
 
-    versions = _parse_mirror_index_versions(response.text)
+    if html is None:
+        raise _mirror_listing_error(artifact_base_url, detail)
+
+    versions = _parse_mirror_index_versions(html)
     if not versions:
         raise _mirror_listing_error(
             artifact_base_url, f"no version tag folders were found at {index_url}"

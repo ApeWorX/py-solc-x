@@ -65,3 +65,30 @@ jobs:
 
         - name: Run Tests
           run: uv run --group test pytest -m "not fuzzing" -s --cov
+
+    nexus3:
+        runs-on: ubuntu-latest
+
+        services:
+            nexus:
+                image: sonatype/nexus3
+                ports:
+                    - 8081:8081
+
+        env:
+            SOLCX_NEXUS3_URL: http://localhost:8081
+            SOLCX_NEXUS3_REPO: solc-mirror
+
+        steps:
+        - uses: actions/checkout@v6
+
+        - name: Install uv
+          uses: astral-sh/setup-uv@v7
+          with:
+            python-version: "3.12"
+
+        - name: Configure Nexus 3 raw repository
+          run: bash .github/scripts/setup-nexus3.sh
+
+        - name: Run Nexus 3 integration tests
+          run: uv run --group test pytest tests/install/test_nexus3_integration.py --no-install -m nexus3 -s --cov

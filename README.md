@@ -45,7 +45,8 @@ solcx.install_solc("0.8.28", artifact_base_url="https://artifacts.example/solc-m
 
 You can also set the `SOLCX_ARTIFACT_BASE_URL` environment variable.
 When a mirror is configured, py-solc-x lists versions from the HTML directory index at `<base_url>/`.
-If that index is unavailable, pass an explicit compiler version.
+On Nexus 3, if that request fails, listing is retried at the matching `/service/rest/repository/browse/` URL.
+If no browsable index is available, pass an explicit compiler version.
 
 ## Documentation
 
